@@ -1,3 +1,4 @@
+#pragma once
 #include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
@@ -38,7 +39,7 @@ public:
     std::ifstream jsonl_file(path);
 
     if (!jsonl_file)
-      throw new std::runtime_error("File Not Found");
+      throw std::runtime_error("File Not Found");
 
     for (std::string line; std::getline(jsonl_file, line);) {
       auto parsed_line = nlohmann::json::parse(line);
