@@ -1,7 +1,9 @@
 
 #pragma once
 #include <cstddef>
+#include <functional>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <list>
 #include <mutex>
@@ -26,7 +28,6 @@ public:
 class LRU_Store {
 public:
   std::unordered_map<int, KV_Block> Store;
-  // std::size_t miss = 0, hit = 0;
   std::size_t cache_size;
   std::list<int> LRU_list;
   LRU_Store(std::size_t size) : Store(size), cache_size(size) {}
@@ -41,12 +42,6 @@ public:
                     std::pair<int, KV_Block>(it, Store.at(it)));
       Store.erase(it);
     }
-    // for (auto &[id, block] : result) {
-    //   std::cout << std::format("evicted id: {} init: {} last access: {} "
-    //                            "sequence depth: {} prev: {} \n",
-    //                            id, block.init_ts, block.last_accessed,
-    //                            block.sequence_depth, block.parent_id);
-    // }
     return result;
   }
 
@@ -57,24 +52,17 @@ public:
     LRU_list.push_front(id);
     block.list_iterator = LRU_list.begin();
   }
-  KV_Block *query(int id) {
-    auto pair = Store.find(id);
-    if (pair != Store.end())
-      return &pair->second;
-    return NULL;
-  }
+  bool query(int id) { return Store.contains(id); }
   bool insert_or_update(int id, int ts, std::size_t sequence_depth,
                         int parent_id = -1) {
     auto it = Store.find(id);
     bool hit;
     if (it != Store.end()) {
-      // hit++;
       hit = true;
       auto *block = &it->second;
       block->access_count++;
       block->last_accessed = ts;
     } else {
-      // miss++;
       hit = false;
       if (Store.size() == cache_size)
         evict(1);
@@ -102,7 +90,6 @@ public:
 class LFU_Store {
 public:
   std::unordered_map<int, LFU_Block> Store;
-  // std::size_t miss = 0, hit = 0;
   std::unordered_map<int, std::list<std::size_t>> Freq_map;
   int min_freq = 1;
   std::size_t cache_size;
@@ -128,27 +115,13 @@ public:
       if (curr_freq.empty())
         min_freq++;
     }
-    // for (auto &[id, block] : result) {
-    //   std::cout << std::format("evicted id: {} frequency: {} last access: {}
-    //   "
-    //                            "sequence depth: {} prev: {} \n",
-    //                            id, block.access_count, block.last_accessed,
-    //                            block.sequence_depth, block.parent_id);
-    // }
     return result;
   }
-  // void on_access(int id, LFU_Block &block) {}
-  LFU_Block *query(int id) {
-    auto pair = Store.find(id);
-    if (pair != Store.end())
-      return &pair->second;
-    return NULL;
-  }
+  bool query(int id) { return Store.contains(id); }
   bool insert_or_update(int id, int ts, std::size_t sequence_depth,
                         int parent_id = -1) {
     auto it = Store.find(id);
     if (it != Store.end()) {
-      // hit++;
       auto *block = &it->second;
       Freq_map.at(block->access_count).erase(block->list_it);
       if (block->access_count == min_freq && Freq_map.at(min_freq).empty()) {
@@ -165,7 +138,6 @@ public:
       block->list_it = next_freq.insert(next_freq.begin(), id);
       return true;
     } else {
-      // miss++;
       if (Store.size() == cache_size)
         evict(1);
       min_freq = 1;
@@ -184,7 +156,6 @@ public:
 class LengthAware_Store {
 public:
   std::unordered_map<int, LFU_Block> Store;
-  // std::size_t miss = 0, hit = 0;
   std::unordered_map<int, std::list<std::size_t>> SequenceDepth_Map;
   int max_depth = 0;
   std::size_t cache_size;
@@ -213,13 +184,6 @@ public:
       if (curr_depth.empty())
         max_depth--;
     }
-    // for (auto &[id, block] : result) {
-    //   std::cout << std::format("evicted id: {} frequency: {} last access: {}
-    //   "
-    //                            "sequence depth: {} prev: {} \n",
-    //                            id, block.access_count, block.last_accessed,
-    //                            block.sequence_depth, block.parent_id);
-    // }
     return result;
   }
 
@@ -234,24 +198,17 @@ public:
                         int parent_id = -1) {
     auto it = Store.find(id);
     if (it != Store.end()) {
-      // hit++;
-      // update block
       auto *block = &it->second;
       block->access_count++;
       block->last_accessed = ts;
       return true;
     } else {
-      // miss++;
-      // evict if full
       if (Store.size() == cache_size)
         evict(1);
 
-      // max_depth is used to get current leaf node with biggest sequence depth
-      // to be used for O(1) eviction
       if (max_depth < static_cast<int>(sequence_depth))
         max_depth = sequence_depth;
 
-      // insert block
       if (!SequenceDepth_Map.contains(sequence_depth))
         SequenceDepth_Map.insert(std::pair<int, std::list<std::size_t>>(
             sequence_depth, std::list<std::size_t>()));
@@ -259,6 +216,115 @@ public:
       auto it = depth.insert(depth.begin(), id);
       Store.insert(std::pair<int, LFU_Block>(
           id, {ts, ts, 1, sequence_depth, parent_id, it}));
+      return false;
+    }
+  }
+};
+
+// implementation based off of the description: "similar to LFU but prioritizing
+// cache blocks occurring later in requests" in arXiv:2407.00079
+class depth_b {
+public:
+  std::unordered_map<std::size_t, std::list<int>> bucket;
+  int max_depth = 0;
+
+  void push(int id, std::size_t seq_depth) {
+    if (seq_depth > max_depth)
+      max_depth = seq_depth;
+    bucket[seq_depth].push_front(id);
+  }
+  int pop() {
+    while (max_depth > 0) {
+      auto it = bucket.find(max_depth);
+      if (it != bucket.end() && !it->second.empty()) {
+        int res = it->second.back();
+        it->second.pop_back();
+        return res;
+      }
+      max_depth--;
+    }
+    // Check depth 0 if 0 is a valid seq_depth
+    auto it = bucket.find(0);
+    if (it != bucket.end() && !it->second.empty()) {
+      int res = it->second.back();
+      it->second.pop_back();
+      return res;
+    }
+    return -1;
+  }
+  bool pop(int id, std::size_t seq_depth) {
+    bool res = false;
+    if (bucket.contains(seq_depth))
+      if (bucket.at(seq_depth).remove_if(
+              [&id](const int &a) { return a == id; }))
+        res = true;
+    return res;
+  }
+  bool empty() {
+    for (auto it = bucket.begin(); it != bucket.end(); it++)
+      if (it->second.empty()) {
+        return false;
+      }
+    return true;
+  }
+};
+
+class Mooncake_LengthAware_Store {
+public:
+  std::unordered_map<int, LFU_Block> Store;
+  std::unordered_map<int, depth_b> Freq_map;
+  int min_freq = std::numeric_limits<int>::max();
+  std::size_t cache_size;
+  Mooncake_LengthAware_Store(std::size_t cache_size)
+      : cache_size(cache_size), Store(cache_size) {}
+  Mooncake_LengthAware_Store()
+      : cache_size(std::numeric_limits<std::size_t>::max()) {}
+  std::vector<std::pair<int, LFU_Block>> evict(std::size_t N) {
+    std::vector<std::pair<int, LFU_Block>> result;
+    while (!Store.empty() && result.size() < N) {
+      auto it = Freq_map.find(min_freq);
+      if (it == Freq_map.end() || it->second.empty()) {
+        min_freq++;
+        continue;
+      }
+
+      auto &curr_freq = it->second;
+      while (!curr_freq.empty() && result.size() < N) {
+        int id = curr_freq.pop();
+        result.push_back(std::pair<int, LFU_Block>(id, Store.at(id)));
+        Store.erase(id);
+      }
+      if (curr_freq.empty())
+        min_freq++;
+    }
+    return result;
+  }
+  bool query(int id) { return Store.contains(id); }
+  bool insert_or_update(int id, int ts, std::size_t sequence_depth,
+                        int parent_id = -1) {
+    auto it = Store.find(id);
+    if (it != Store.end()) {
+      auto *block = &it->second;
+      Freq_map.at(block->access_count).pop(id, block->sequence_depth);
+
+      if (block->access_count == min_freq && Freq_map.at(min_freq).empty()) {
+        min_freq++;
+      }
+      block->access_count++;
+      block->last_accessed = ts;
+      Freq_map[block->access_count].push(id, sequence_depth);
+      return true;
+    } else {
+      if (Store.size() == cache_size)
+        evict(1);
+      min_freq = 1;
+      if (!Freq_map.contains(1))
+        Freq_map.insert(std::pair<int, depth_b>(1, depth_b()));
+      auto &next_freq = Freq_map.at(1);
+      next_freq.push(id, sequence_depth);
+      Store.insert(
+          std::pair<int, LFU_Block>(id, {ts, ts, 1, sequence_depth, parent_id,
+                                         std::list<std::size_t>::iterator()}));
       return false;
     }
   }
